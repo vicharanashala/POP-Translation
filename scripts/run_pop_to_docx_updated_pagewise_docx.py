@@ -391,25 +391,10 @@ def make_generate_content_config(enable_google_search: bool = True, thinking_lev
 
 
 # -- Gemini Batch API ----------------------------------------------------------
-# The same request translate_page_pdf_to_html_gemini sends, written out as one
+# The same request translate_transcript_to_html_gemini sends, written out as one
 # line of a Batch API input file instead of sent at once. Google runs the lines
 # later (hours, not seconds) at half price and outside the daily request limit;
 # the caller (dashboard/routes_translation.py) submits, polls and collects.
-
-def gemini_batch_request(pdf_path: Path, prompt: str, enable_google_search: bool,
-                         thinking_level: str = "HIGH") -> dict:
-    png_bytes = render_pdf_page_to_png_bytes(pdf_path)
-    request = {
-        "contents": [{"role": "user", "parts": [
-            {"text": prompt},
-            {"inline_data": {"mime_type": "image/png", "data": base64.b64encode(png_bytes).decode("ascii")}},
-        ]}],
-        "generation_config": {"thinking_config": {"thinking_level": thinking_level.upper()}},
-    }
-    if enable_google_search:
-        request["tools"] = [{"google_search": {}}]
-    return request
-
 
 def gemini_batch_text_request(prompt: str, transcript: str) -> dict:
     """One line of a batch input file for the transcript path: the same text

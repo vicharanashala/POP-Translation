@@ -766,11 +766,12 @@ class TranslationJobOut(BaseModel):
     shareable_name: str | None = None
     kind: TranslationJobKind
     mode: TranslationMode = TranslationMode.normal  # normal / flex / batch -- the tag on the queue item
-    # 0: one model call per page does the reading and the translation. 1: OCR
+    # 0: Bodhan's OCR reads the page and its own model translates it. 1: our OCR
     # reads the page, then Gemini Flash translates the text. The one the job
     # last ran with; a restart may change it.
     pipeline: int = 0
-    # The Gemini model picked for this job, null for the default; and what its
+    # The Gemini model picked for this job, null for the default (pipeline 0:
+    # Bodhan's, whose calls are not priced here); and what its Gemini
     # calls have cost so far in USD (null until a priced call comes back). Kept
     # on a failed or cancelled job, so it is what the finished pages cost.
     model: str | None = None

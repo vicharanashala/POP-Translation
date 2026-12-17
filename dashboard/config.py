@@ -106,7 +106,7 @@ DASHBOARD_TRANSLATE_CONCURRENCY = max(1, int(_env("DASHBOARD_TRANSLATE_CONCURREN
 
 # The two-step translation (pipeline 1): a self-hosted OCR service reads each
 # page, then Gemini Flash translates the transcript. Without OCR_URL pipeline 1
-# is simply unavailable and every translation runs as pipeline 0, as before.
+# is simply unavailable and a start that names no pipeline runs as pipeline 0.
 OCR_URL = _env("OCR_URL")
 FLASH_MODEL = _env("GEMINI_FLASH_MODEL") or "gemini-3.8-flash"
 TRANSCRIPT_PROMPT_FILE = REPO_ROOT / "prompts" / "transcript_to_english.txt"
@@ -116,6 +116,24 @@ def flash_api_key() -> str:
     """Flash's own key when it is billed apart from the main one, else the main
     Gemini key. Read at call time, like every key here."""
     return _env("GEMINI_FLASH_API_KEY") or _env("GEMINI_API_KEY")
+
+
+# Pipeline 0: Bodhan's hosted OCR, then its translation model (dashboard/bodhan.py).
+# Keys are issued per model, hence two. The concurrency caps are for the whole
+# server, across jobs: Bodhan limits each key's requests per minute and at once.
+BODHAN_BASE_URL = (_env("BODHAN_BASE_URL") or "https://api.bodhan.ai/v1").rstrip("/")
+BODHAN_TRANSLATE_MODEL = "indic-translate"
+BODHAN_TIMEOUT_SECONDS = max(1, int(_env("BODHAN_TIMEOUT_SECONDS") or 180))
+BODHAN_OCR_CONCURRENCY = max(1, int(_env("BODHAN_OCR_CONCURRENCY") or 2))
+BODHAN_TRANSLATE_CONCURRENCY = max(1, int(_env("BODHAN_TRANSLATE_CONCURRENCY") or 3))
+
+
+def bodhan_ocr_key() -> str:
+    return _env("BODHAN_OCR_API_KEY")
+
+
+def bodhan_translate_key() -> str:
+    return _env("BODHAN_TRANSLATE_API_KEY")
 
 # Fixed, pre-created Zoho WorkDrive subfolder IDs for the dashboard's three
 # upload kinds -- see dashboard/zoho_layout.py.
