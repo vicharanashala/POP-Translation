@@ -63,7 +63,7 @@ workdir/<stem>/
 Behaviour:
 - If a page PDF already exists and `overwrite=False`, that page is skipped (`reused` count in log).
 - Validates `start_page` / `end_page` bounds against the actual PDF page count.
-- Logs `selected_pages=N` — this value is parsed by `_parse_log_pages()` to show progress in the job status API.
+- Logs `selected_pages=N`.
 
 ---
 
@@ -276,6 +276,5 @@ Re-run the same command (without `--overwrite`) to pick up only failed or missin
 - Translation, image injection, DOCX conversion summaries
 - Aggregate stats: avg page time, pages/hour
 
-`_parse_log_pages()` in `pop_server.py` reads this file to drive real-time job progress:
 - `selected_pages=N` → total page count
 - `Translation progress | completed N/M` → pages done so far

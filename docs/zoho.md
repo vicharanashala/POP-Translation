@@ -95,7 +95,7 @@ When `override-name-exist=true` is used, Zoho sometimes omits the file ID from t
 
 ### `upload_file(filename, content_bytes, parent_id)`
 
-Uploads bytes directly (in-memory). Used for `master.json` and small audit files. Falls back to `list_folder()` for ID if the response is ambiguous.
+Uploads bytes directly (in-memory). Falls back to `list_folder()` for ID if the response is ambiguous.
 
 ---
 
@@ -142,7 +142,7 @@ All use `PATCH /api/v1/files/{file_id}` with JSON:API payload.
 }
 ```
 
-Results are cached with a **60-second TTL** (`_tree_cache`). Separate caches for `Data/` and `Workdir/`. Mutations that affect these trees call `_invalidate_data_cache()` or `_invalidate_workdir_cache()`.
+Results are cached with a **60-second TTL** (`_tree_cache`). Mutations that affect the `Workdir/` tree call `_invalidate_workdir_cache()`.
 
 ---
 

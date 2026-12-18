@@ -294,12 +294,8 @@ Steps:
 
 When the server starts (`lifespan` context manager):
 
-1. Creates `pop-data/POP_Work/Workdir/` and `/tmp/pop_chunks/` directories.
+1. Creates the `pop-data/POP_Work/Workdir/` directory.
 2. Initializes the Zoho WorkDrive singleton (token refresh, session setup).
-3. Spawns a daemon thread to **load or build master.json**:
-   - If `master.json` exists in Zoho root: downloads and parses it (`_master_ready` event set).
-   - If not (or parse fails): walks the entire `Data/` and `Workdir/` trees to rebuild it.
-   - `GET /state-table` returns `{"status": "loading"}` until this completes.
 
 ---
 
