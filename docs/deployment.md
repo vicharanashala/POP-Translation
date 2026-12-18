@@ -8,7 +8,11 @@ All secrets are read from environment or a `.env` file (loaded via `python-doten
 
 | Variable | Required | Description |
 |---|---|---|
-| `LLM_PROVIDER` | No | Translation backend: `gemini` (default) or `minimax` |
+| `BODHAN_OCR_API_KEY`, `BODHAN_TRANSLATE_API_KEY` | Yes, for the dashboard's pipeline 0 | Bodhan keys, one per model (`indic-ocr`, `indic-translate`), from console.bodhan.ai. Without both, starting pipeline 0 is a 400 that names the missing one |
+| `BODHAN_OCR_CONCURRENCY`, `BODHAN_TRANSLATE_CONCURRENCY` | No (defaults `2`, `3`) | Requests in flight at once, for the whole server across jobs. Keep within the key's `x-ratelimit-limit-parallel-requests`, which the server logs after its first successful call |
+| `BODHAN_TIMEOUT_SECONDS` | No (default `180`) | Time limit of one Bodhan request |
+| `OCR_URL` | Yes, for the dashboard's pipeline 1 | The self-hosted OCR service's `/parse` endpoint. Pipeline 1 also needs `GEMINI_API_KEY` (or `GEMINI_FLASH_API_KEY`) |
+| `LLM_PROVIDER` | No | Model of the older `POST /run/pop` only: `gemini` (default) or `minimax`. Pipeline 0 does not use it |
 | `GEMINI_API_KEY` | Yes, if `LLM_PROVIDER=gemini` (unless `skip_translation=true`) | Google Gemini API key |
 | `MINIMAX_API_KEY` | Yes, if `LLM_PROVIDER=minimax` (unless `skip_translation=true`) | MiniMax API key |
 | `ZOHO_CLIENT_ID` | Yes | Zoho OAuth app client ID |
@@ -90,6 +94,12 @@ services:
       - LLM_PROVIDER=${LLM_PROVIDER:-gemini}
       - GEMINI_API_KEY=${GEMINI_API_KEY}
       - MINIMAX_API_KEY=${MINIMAX_API_KEY}
+      - BODHAN_OCR_API_KEY=${BODHAN_OCR_API_KEY:-}
+      - BODHAN_TRANSLATE_API_KEY=${BODHAN_TRANSLATE_API_KEY:-}
+      - BODHAN_OCR_CONCURRENCY=${BODHAN_OCR_CONCURRENCY:-2}
+      - BODHAN_TRANSLATE_CONCURRENCY=${BODHAN_TRANSLATE_CONCURRENCY:-3}
+      - BODHAN_TIMEOUT_SECONDS=${BODHAN_TIMEOUT_SECONDS:-180}
+      - OCR_URL=${OCR_URL:-}
       - ZOHO_CLIENT_ID=${ZOHO_CLIENT_ID}
       - ZOHO_CLIENT_SECRET=${ZOHO_CLIENT_SECRET}
       - ZOHO_REFRESH_TOKEN=${ZOHO_REFRESH_TOKEN}
@@ -236,6 +246,8 @@ cat > .env <<EOF
 LLM_PROVIDER=gemini
 GEMINI_API_KEY=your_key
 MINIMAX_API_KEY=your_key
+BODHAN_OCR_API_KEY=your_key
+BODHAN_TRANSLATE_API_KEY=your_key
 ZOHO_CLIENT_ID=your_id
 ZOHO_CLIENT_SECRET=your_secret
 ZOHO_REFRESH_TOKEN=your_token

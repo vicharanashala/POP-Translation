@@ -34,8 +34,8 @@ the empty pages. A job's pages are given up only by deleting the job.
 It used to be all or nothing -- one bad page out of 146 threw away the other
 145.
 
-THREE MODES, a tag on the job (`mode`): normal (one Gemini call a page, now),
-flex (the same calls on Google's half-price best-effort tier -- each page can
+THREE MODES, a tag on the job (`mode`), of which pipeline 0 has only the first:
+normal (a page at a time, now), flex (the same Gemini calls on Google's half-price best-effort tier -- each page can
 take 1-15 minutes, and it still counts against the daily request limit) and
 batch (every page in ONE Gemini Batch API job: half price, outside the daily
 limit, but Google takes up to 24 hours). A batch job goes through
@@ -48,8 +48,8 @@ pass, which writes each page's HTML where the normal call would have, so the
 rest -- images, .docx, upload, merge -- is the same code for all three modes.
 
 TWO PIPELINES, a tag on the job (`pipeline`, 0 or 1; a start may change it on a
-resume). 0 is the original: one model call a page reads the page image and
-translates it. 1 reads the page with the self-hosted OCR service, then Gemini
+resume). 0 is Bodhan's: its hosted OCR reads the page image, then its
+translation model translates the text (dashboard/bodhan.py). 1 reads the page with the self-hosted OCR service, then Gemini
 Flash translates the text. Both end in the same translated.html, so the images,
 .docx, upload and merge below are one code path. The OCR service takes a page
 at a time, so every pipeline-1 OCR call goes through ONE worker shared by all
@@ -63,8 +63,8 @@ transcript (page_links stays ""), 2 the translated .docx. A page is done ONLY at
 
     stage  pipeline 0                pipeline 1
     2      skip                      skip
-    1      one call on the image     translate the stored transcript
-    0      one call on the image     OCR, store it, translate it
+    1      Bodhan, from the image    translate the stored transcript
+    0      Bodhan, from the image    OCR, store it, translate it
 
 so a job may be stopped and carried on with either pipeline. Reaching stage 2
 replaces the transcript in the slot, and the transcript is trashed.
@@ -73,18 +73,20 @@ Pipeline 1 runs in all three modes. Flex is the same Flash call on the
 half-price tier. Batch cannot batch the OCR (our own service, a page at a
 time), so its first pass reads every page not yet read, one after another, and
 stores the transcripts; then ONE batch of text requests goes to Google, and the
-pass returns as for pipeline 0. The second pass turns each result into the
+pass returns. The second pass turns each result into the
 page's translated.html and finishes the page as usual. A page whose OCR failed
 in the first pass has no request, and is reported failed after the second.
 
-A start may also name `model`, one of GEMINI_MODELS, for either pipeline: the
-one-call path then goes to that Gemini model whatever LLM_PROVIDER is, and the
-transcript path translates with it instead of Flash. Every call's token counts
-are priced (_cost_usd) and added to the job's `cost_usd` as the page comes
+A start may also name `model`, one of GEMINI_MODELS, which pipeline 1 then
+translates with instead of Flash; pipeline 0 has one model and ignores it. Every
+Gemini call's token counts are priced (_cost_usd) and added to the job's `cost_usd` as the page comes
 back, so a failed or cancelled job still shows what its finished pages cost.
 
-Gated by GET /config's translation_available flag, which requires both an LLM
-API key and TRANS=on (dashboard/config.py).
+Pipeline 0 used to be one Gemini call a page, in all three modes. A batch it had
+already sent to Google when that changed is still collected by the second pass.
+
+Gated by GET /config's translation_available flag, which requires TRANS=on and
+the keys of at least one pipeline (dashboard/config.py).
 """
 from __future__ import annotations
 
@@ -106,12 +108,15 @@ from pymongo import ASCENDING, DESCENDING
 
 from dashboard import events, zoho_layout
 from dashboard.config import (
+    BODHAN_TRANSLATE_MODEL,
     DASHBOARD_TRANSLATE_CONCURRENCY,
     FLASH_MODEL,
     OCR_URL,
     REPO_ROOT,
     TRANS_ENABLED,
     TRANSCRIPT_PROMPT_FILE,
+    bodhan_ocr_key,
+    bodhan_translate_key,
     flash_api_key,
 )
 from dashboard.access import require_admin
@@ -211,13 +216,20 @@ def _page_stages(stored, links, file_ids) -> list[int]:
 
 
 def _page_action(stage: int, pipeline: int) -> str:
-    """What this run does with a page: skip | single_call | translate_transcript
+    """What this run does with a page: skip | bodhan | translate_transcript
     | ocr_then_translate. The table is in the module docstring."""
     if stage == 2:
         return "skip"
     if pipeline == 0:
-        return "single_call"
+        return "bodhan"
     return "translate_transcript" if stage == 1 else "ocr_then_translate"
+
+
+def _pipeline_zero_missing() -> str | None:
+    """Why pipeline 0 cannot run on this server, or None if it can."""
+    missing = [name for name, key in (("BODHAN_OCR_API_KEY", bodhan_ocr_key()),
+                                      ("BODHAN_TRANSLATE_API_KEY", bodhan_translate_key())) if not key]
+    return f"{' and '.join(missing)} not set" if missing else None
 
 
 def _pipeline_one_missing() -> str | None:
@@ -231,8 +243,7 @@ def _pipeline_one_missing() -> str | None:
 
 def _pipeline_of(body) -> int:
     """The pipeline a start asks for, in any mode. Left out, it is 1 wherever
-    pipeline 1 can run, else 0, so a server without the OCR service behaves as
-    it always did. Asking for 1 outright where it cannot run is an error, not
+    pipeline 1 can run, else 0. Asking for 1 outright where it cannot run is an error, not
     a quiet 0."""
     raw = (body or {}).get("pipeline")
     if raw is None:
@@ -295,9 +306,8 @@ def _hydrate_jobs(db, rows: list[dict]) -> list[TranslationJobOut]:
 
 @router.get("/config", response_model=ConfigOut)
 def get_config():
-    from pop_server import LLM_API_KEY_ENV
-
-    return ConfigOut(translation_available=TRANS_ENABLED and bool(os.environ.get(LLM_API_KEY_ENV)))
+    return ConfigOut(translation_available=TRANS_ENABLED and (
+        _pipeline_zero_missing() is None or _pipeline_one_missing() is None))
 
 
 def _person(value) -> str | None:
@@ -313,15 +323,14 @@ def start_translation(document_id: str, body: dict | None = Body(default=None), 
     recorded on the document when the translation lands; mode defaults to
     normal; pipeline picks how a page is translated (see the module docstring)
     and defaults to 1 where it can run, else 0. Pipeline 1 works in every mode,
-    and is a 400 where the server has no OCR service or no Gemini key. model, left out,
-    is the server's own for pipeline 0 and Flash for pipeline 1.
+    and is a 400 where the server has no OCR service or no Gemini key. Pipeline 0 is
+    a 400 in any mode but normal, and where the server has no Bodhan keys. model is
+    pipeline 1's, Flash when left out; pipeline 0 ignores it.
 
     There is no separate redo: if the document's last job FAILED or was
     CANCELLED, this picks that same job up again and translates only the pages
     it has no link for.
     """
-    from pop_server import LLM_API_KEY_ENV, LLM_PROVIDER
-
     if not TRANS_ENABLED:
         raise HTTPException(503, "translation is currently out of order")
     try:
@@ -333,16 +342,12 @@ def start_translation(document_id: str, body: dict | None = Body(default=None), 
         raise HTTPException(422, f"model must be one of: {', '.join(GEMINI_MODELS)}")
     pipeline = _pipeline_of(body)
     if pipeline == 0:
-        # The original call's own key and provider -- or Gemini's, for a model
-        # picked by name. Pipeline 1 is Gemini whatever model it uses, checked
-        # in _pipeline_of.
-        if model:
-            if not flash_api_key():
-                raise HTTPException(400, "no Gemini key is set (GEMINI_API_KEY) -- translation unavailable")
-        elif not os.environ.get(LLM_API_KEY_ENV):
-            raise HTTPException(400, f"{LLM_API_KEY_ENV} is not set -- translation unavailable")
-        if mode is not TranslationMode.normal and LLM_PROVIDER != "gemini":
-            raise HTTPException(400, f"{mode.value} translation needs Gemini; this server uses {LLM_PROVIDER}")
+        # Pipeline 1's own needs are checked in _pipeline_of.
+        if mode is not TranslationMode.normal:
+            raise HTTPException(400, f"pipeline 0 has no {mode.value} mode -- use normal, or pipeline 1")
+        if (why := _pipeline_zero_missing()) is not None:
+            raise HTTPException(400, f"pipeline 0 is unavailable: {why}")
+        model = BODHAN_TRANSLATE_MODEL
 
     oid = _to_object_id(document_id, "document")
     _expire_lost_jobs(db)
@@ -608,28 +613,6 @@ def _wait_for(future):
     return future.result()
 
 
-def _translate_one_page(pdf_path: Path, docx_path: Path, doc_name: str, req, api_key: str, prompt: str,
-                        tier: str | None = None, provider: str | None = None, on_usage=None) -> str | None:
-    """Translate -> images -> one-page .docx for one page. Returns None on
-    success, else why it failed. A page whose translated.html is already there
-    (a batch result) skips the translate step."""
-    from pop_server import LLM_PROVIDER
-    import run_pop_to_docx_updated_pagewise_docx as pop
-
-    ctl.check_cancel()
-    result = pop.process_translation_for_page(
-        page_pdf_path=pdf_path, prompt=prompt, model=req.model, api_key=api_key,
-        overwrite_existing=False, max_retries=req.max_retries, retry_wait_seconds=req.retry_wait_seconds,
-        enable_google_search=not req.disable_google_search, provider=provider or LLM_PROVIDER,
-        gemini_service_tier=tier,
-    )
-    if result.get("status") == "failed":
-        return f"translation: {result.get('error') or 'failed'}"
-    if on_usage and result.get("usage"):
-        on_usage(result["usage"])
-    return _images_and_docx(pdf_path, docx_path, doc_name)
-
-
 def _images_and_docx(pdf_path: Path, docx_path: Path, doc_name: str) -> str | None:
     """From a page's translated.html to its one-page .docx -- the part of a
     page both pipelines share. Returns None on success, else why it failed."""
@@ -660,8 +643,7 @@ def _run_translation(job_id: ObjectId, document_id: ObjectId) -> None:
     Not pop_server._run_one_doc, which throws the whole document away when one
     page fails and builds the .docx only after every page has translated.
     """
-    from pop_server import (DEFAULT_MODEL, LLM_API_KEY_ENV, LLM_PROVIDER, POP_WORK, PROMPT_FILE, PopRequest,
-                            _get_zoho, _tl_stdout)
+    from pop_server import DEFAULT_MODEL, LLM_API_KEY_ENV, POP_WORK, PopRequest, _get_zoho, _tl_stdout
     import run_pop_to_docx_updated_pagewise_docx as pop
 
     ctl.set_job_id(str(job_id))
@@ -711,21 +693,19 @@ def _run_translation(job_id: ObjectId, document_id: ObjectId) -> None:
         mode = job.get("mode") or TranslationMode.normal.value
         errors: dict[int, str] = {}
 
-        # Three attempts a page, each cut off after two minutes without a full
-        # reply (GEMINI_ATTEMPT_TIMEOUT_SECONDS in the script); then the page is
-        # left "" and the job moves on to the next one.
-        # Pipeline 1, or a model picked by name, is a Gemini call whatever
-        # LLM_PROVIDER is.
+        # Three attempts a page, each cut off after a while without a full reply
+        # (GEMINI_ATTEMPT_TIMEOUT_SECONDS in the script, BODHAN_TIMEOUT_SECONDS);
+        # then the page is left "" and the job moves on to the next one.
         chosen = job.get("model")
-        gemini = pipeline == 1 or bool(chosen)
         model_name = chosen or (FLASH_MODEL if pipeline == 1 else DEFAULT_MODEL)
         # Google Search stays off for every model: it is billed per query, and
         # PopRequest's own default is on.
         req = PopRequest(state="_dashboard", crop=str(document_id), model=model_name, disable_google_search=True,
                          max_retries=FLEX_PAGE_ATTEMPTS if job.get("mode") == TranslationMode.flex.value
                          else PAGE_ATTEMPTS)
-        api_key = flash_api_key() if gemini else os.environ[LLM_API_KEY_ENV]
-        prompt = PROMPT_FILE.read_text(encoding="utf-8")
+        # The Gemini key. Pipeline 0 needs it only to collect a batch sent to
+        # Google before it moved to Bodhan, with the key that sent it.
+        api_key = flash_api_key() if pipeline == 1 or chosen else os.environ.get(LLM_API_KEY_ENV)
         if pipeline == 1:
             transcript_prompt = TRANSCRIPT_PROMPT_FILE.read_text(encoding="utf-8").replace(
                 "{language}", LANGUAGES.get(doc.get("language")) or "Indian-language")
@@ -794,15 +774,26 @@ def _run_translation(job_id: ObjectId, document_id: ObjectId) -> None:
             (pdf.parent / "translated.html").write_text(html_text, encoding="utf-8")
             return _images_and_docx(pdf, docx_paths[i], doc_name)
 
+        def via_bodhan(i: int) -> str | None:
+            """Pipeline 0 for one page: Bodhan's OCR and translation, then the
+            shared images + .docx. Returns None on success, else why."""
+            from dashboard import bodhan
+
+            pdf = page_pdfs[i]
+            html_path = pdf.parent / "translated.html"
+            if not html_path.exists():  # an old Gemini batch's second pass has put it there
+                try:
+                    html_text = bodhan.translate_page(pdf, req.max_retries, req.retry_wait_seconds)
+                except Exception as e:  # noqa: BLE001 -- ApiLimitReached is not an Exception
+                    return f"translation: {e}"
+                html_path.write_text(html_text, encoding="utf-8")
+            return _images_and_docx(pdf, docx_paths[i], doc_name)
+
         def one(i: int, text: str | None = None) -> None:
             ctl.set_job_id(str(job_id))
             _tl_stdout.buf = stdout_buf
             try:
-                if pipeline == 1:
-                    why = via_ocr(i, text)
-                else:
-                    why = _translate_one_page(page_pdfs[i], docx_paths[i], doc_name, req, api_key, prompt, tier,
-                                              "gemini" if gemini else LLM_PROVIDER, spend)
+                why = via_ocr(i, text) if pipeline == 1 else via_bodhan(i)
                 if why is None:
                     ctl.check_cancel()
                     fid = zoho_layout.upload_translation(
@@ -823,29 +814,24 @@ def _run_translation(job_id: ObjectId, document_id: ObjectId) -> None:
             finally:
                 _tl_stdout.buf = None
 
-        if mode == TranslationMode.batch.value and todo:
+        if mode == TranslationMode.batch.value and todo and (pipeline == 1 or second_pass):
             if not job.get("batch_name"):
-                if pipeline == 1:
-                    # First pass: the OCR cannot be batched, so read the pages that
-                    # are not read yet, one after another, then batch the text.
-                    transcripts: dict[int, str] = {}
-                    for i in todo:
-                        ctl.check_cancel()
-                        text, why = get_transcript(i)
-                        if why is not None:
-                            errors[i] = why
-                        elif text:
-                            transcripts[i] = text
-                        else:
-                            one(i, "")  # a blank page needs no model call: finish it now
-                    if transcripts:
-                        _submit_batch(job_id, list(transcripts), page_pdfs, req, api_key, transcript_prompt,
-                                      doc_root, transcripts)
-                        return  # Google has the text now; the batch poller takes it from here
-                    todo = []  # nothing to batch: on to the failures, or the merge
-                else:
-                    _submit_batch(job_id, todo, page_pdfs, req, api_key, prompt, doc_root)
-                    return  # Google has the pages now; the batch poller takes it from here
+                # First pass: the OCR cannot be batched, so read the pages that
+                # are not read yet, one after another, then batch the text.
+                transcripts: dict[int, str] = {}
+                for i in todo:
+                    ctl.check_cancel()
+                    text, why = get_transcript(i)
+                    if why is not None:
+                        errors[i] = why
+                    elif text:
+                        transcripts[i] = text
+                    else:
+                        one(i, "")  # a blank page needs no model call: finish it now
+                if transcripts:
+                    _submit_batch(job_id, transcripts, req, api_key, transcript_prompt, doc_root)
+                    return  # Google has the text now; the batch poller takes it from here
+                todo = []  # nothing to batch: on to the failures, or the merge
             else:
                 # Second pass: the batch is done. Each result becomes the page's
                 # translated.html, exactly where the normal call would put it.
@@ -939,21 +925,18 @@ def _batch_state(batch) -> str | None:
     return getattr(batch.state, "value", batch.state) if batch.state is not None else None
 
 
-def _submit_batch(job_id: ObjectId, todo: list[int], page_pdfs, req, api_key: str, prompt: str, workdir: Path,
-                  transcripts: dict[int, str] | None = None) -> None:
-    """One JSONL line per page still to do, keyed by its index; uploaded, then
-    submitted as one batch. Images go inline, so the file can run to a few
-    hundred MB for a long document -- far under the 2 GB limit. With
-    `transcripts` (pipeline 1) each line is the prompt plus that page's text."""
+def _submit_batch(job_id: ObjectId, transcripts: dict[int, str], req, api_key: str, prompt: str,
+                  workdir: Path) -> None:
+    """One JSONL line per page still to do, keyed by its index: the prompt plus
+    that page's transcript. Uploaded, then submitted as one batch."""
     from google.genai import types
     import run_pop_to_docx_updated_pagewise_docx as pop
 
     lines = workdir / "batch_input.jsonl"
     with lines.open("w", encoding="utf-8") as f:
-        for i in todo:
+        for i, transcript in transcripts.items():
             ctl.check_cancel()
-            request = (pop.gemini_batch_text_request(prompt, transcripts[i]) if transcripts is not None
-                       else pop.gemini_batch_request(page_pdfs[i], prompt, not req.disable_google_search))
+            request = pop.gemini_batch_text_request(prompt, transcript)
             f.write(json.dumps({"key": str(i), "request": request}) + "\n")
     client = _gemini(api_key)
     uploaded = client.files.upload(file=lines, config=types.UploadFileConfig(
@@ -969,7 +952,7 @@ def _submit_batch(job_id: ObjectId, todo: list[int], page_pdfs, req, api_key: st
         raise
     # Written before anything else can fail, so a cancel can always reach it.
     _set_job(job_id, batch_name=batch.name, batch_state=_batch_state(batch))
-    print(f"[translate] job {job_id}: {len(todo)} page(s) submitted as {batch.name}", flush=True)
+    print(f"[translate] job {job_id}: {len(transcripts)} page(s) submitted as {batch.name}", flush=True)
     ctl.check_cancel()
 
 

@@ -2,6 +2,28 @@
 
 The pipeline lives in `scripts/run_pop_to_docx_updated_pagewise_docx.py`. It is both importable (used by `pop_server.py`) and runnable as a standalone CLI.
 
+The dashboard's per-document translation has two pipelines that replace Stage 2 only; the rest of this page is shared. The Gemini call described under Stage 2 now serves `POST /run/pop` and the CLI.
+
+| Dashboard pipeline | Stage 2 | Modes |
+|---|---|---|
+| 0 | Bodhan's hosted OCR, then its translation model (`dashboard/bodhan.py`) | normal |
+| 1 | Self-hosted OCR, then Gemini (`translate_transcript_to_html_gemini`) | normal, flex, batch |
+
+### Pipeline 0
+
+1. The page is rendered by `render_pdf_page_to_png_bytes` at 200 DPI. A blank page stops here.
+2. `indic-ocr` returns layout blocks in reading order. Their labels become `h1`-`h4`, lists, tables and paragraphs. Pictures are cut out of the page by position into `bodhan_images/`, so they work on scanned pages too. Page headers and footers are found but not read by the OCR: they are left out, with a `[WARN]` in the log.
+3. `indic-translate` gets the whole page's text in one call; blocks with no Indian-language script are kept as they are. If the answer does not line up with the blocks, each is translated on its own. A table that comes back with different cells is translated cell by cell, and a cut-off answer is split and asked again, never used.
+
+Neither model takes instructions, so there is no prompt file and terminology cannot be steered: names of pests, diseases and medicines need a reviewer's eye.
+
+| Bodhan answers | What happens |
+|---|---|
+| Timeout, 5xx, empty or unfinished reply | 3 attempts, 15 s apart; an OCR retry also doubles `max_tokens` |
+| 429 | Every page waits for `retry-after`; not counted as an attempt |
+| 429 for credit, 402, 401, 403 | The job stops and keeps its finished pages (a 401/403 is retried if the key worked in the last 10 minutes) |
+| Other 4xx | The page fails at once |
+
 ---
 
 ## Overview

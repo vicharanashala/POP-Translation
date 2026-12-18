@@ -34,9 +34,9 @@ services:
       - ./results:/app/results:ro
     environment:
       # -- translation pipeline --
-      # LLM_PROVIDER picks which key is required: minimax -> MINIMAX_API_KEY,
-      # gemini -> GEMINI_API_KEY. GET /dashboard/config reports whether the
-      # chosen one is actually set.
+      # LLM_PROVIDER picks the model of the older POST /run/pop only: minimax ->
+      # MINIMAX_API_KEY, gemini -> GEMINI_API_KEY. The dashboard's pipelines do
+      # not use it: 0 needs the two Bodhan keys, 1 needs OCR_URL and a Gemini key.
       - LLM_PROVIDER=${LLM_PROVIDER:-minimax}
       - GEMINI_API_KEY=${GEMINI_API_KEY}
       - MINIMAX_API_KEY=${MINIMAX_API_KEY}
@@ -44,8 +44,15 @@ services:
       - TRANS=${TRANS:-on}
       # Two-step translation (pipeline 1): OCR_URL is the self-hosted OCR
       # service's /parse endpoint. Left empty, every translation runs as
-      # pipeline 0. Gemini calls use GEMINI_API_KEY, as for pipeline 0.
+      # pipeline 0. Its Gemini calls use GEMINI_API_KEY.
       - OCR_URL=${OCR_URL:-}
+      # Pipeline 0: Bodhan's hosted OCR and translation, one key for each.
+      - BODHAN_OCR_API_KEY=${BODHAN_OCR_API_KEY:-}
+      - BODHAN_TRANSLATE_API_KEY=${BODHAN_TRANSLATE_API_KEY:-}
+      # Requests in flight at once, for the whole server; and seconds per request.
+      - BODHAN_OCR_CONCURRENCY=${BODHAN_OCR_CONCURRENCY:-2}
+      - BODHAN_TRANSLATE_CONCURRENCY=${BODHAN_TRANSLATE_CONCURRENCY:-3}
+      - BODHAN_TIMEOUT_SECONDS=${BODHAN_TIMEOUT_SECONDS:-180}
 
       # -- Access --
       # Shared secret every request must carry as `X-Service-Key` (see

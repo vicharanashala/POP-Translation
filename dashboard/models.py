@@ -594,12 +594,12 @@ def new_translation_job(*, document_id, kind: TranslationJobKind,
         "document_id": document_id,
         "kind": kind.value if isinstance(kind, TranslationJobKind) else kind,
         "mode": TranslationMode(mode).value,
-        # How a page is translated: 0 one model call on the page image, 1 OCR
+        # How a page is translated: 0 Bodhan's OCR and translation, 1 our own OCR
         # first, then a text-only Gemini call. Set by each start, so a resumed
         # job may change it.
         "pipeline": pipeline,
-        # The Gemini model the person picked, or None for the default of the
-        # pipeline. cost_usd, the running total of what the job's calls cost, is
+        # Pipeline 1: the Gemini model the person picked, or None for its
+        # default. Pipeline 0: Bodhan's model. cost_usd, the running total of what the job's calls cost, is
         # not here: it appears with the first priced call ($inc needs a number).
         "model": model,
         "status": TranslationJobStatus.queued.value,
@@ -619,7 +619,7 @@ def new_translation_job(*, document_id, kind: TranslationJobKind,
         # page_stage says what each page's file_id IS: 0 nothing yet, 1 the OCR
         # transcript (the translation is still to do; the link stays ""), 2 the
         # translated .docx (link set). A page is done only at 2. A page moves
-        # 0 -> 1 -> 2, or 0 -> 2 on the one-call path; reaching 2 replaces the
+        # 0 -> 1 -> 2, or 0 -> 2 in pipeline 0; reaching 2 replaces the
         # transcript in its slot, which is then trashed.
         "page_links": [],
         "page_file_ids": [],
