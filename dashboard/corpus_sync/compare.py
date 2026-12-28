@@ -61,7 +61,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 from dashboard.corpus_sync.catalogue import Catalogue, save_snapshot
-from dashboard.corpus_sync.crawl import _write_json_atomic
+from dashboard.corpus_sync.crawl import _write_json_atomic, _write_jsonl_atomic
 from dashboard.corpus_sync.fetch import ist_day_start_ms, ms_to_ist
 from dashboard.languages import CORPUS_FOLDER_CODE
 from dashboard.corpus_sync.mapping import (
@@ -530,6 +530,8 @@ def run_compare(crawl_dir: Path, fetch_dir: Path | None, cat: Catalogue, report_
     rows = classify(files, fetched, selection, mappings, cat, cutoff_ms)
 
     _write_csv(report_dir / "comparison.csv", COMPARISON_COLUMNS, rows)
+    # The same rows, typed, for `plan` (migrate.py): no CSV cell parsing.
+    _write_jsonl_atomic(report_dir / "comparison.jsonl", ({k: r.get(k) for k in COMPARISON_COLUMNS} for r in rows))
     for code, name in CATEGORIES.items():
         _write_csv(report_dir / f"{code}_{name}.csv", COMPARISON_COLUMNS, [r for r in rows if r["category"] == code])
     recovery = [r for r in rows if r["created_since_cutoff"] is not False]

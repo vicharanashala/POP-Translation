@@ -10,7 +10,7 @@ about 20k small rows in all, with only the fields named in FIELDS below. ALL
 records are read: the comparison is against everything POP holds, not just the
 records from before or after a date.
 
-TWO SOURCES, the same snapshot:
+THREE SOURCES, the same snapshot:
 
   load_from_export(dir)   files exported by someone with access (mongoexport,
                           one file per collection, JSON lines or a JSON array,
@@ -20,10 +20,23 @@ TWO SOURCES, the same snapshot:
                           CORPUS_SYNC_DB_URL / CORPUS_SYNC_DB_NAME -- names of
                           their own, so the application's read-write staging
                           login (STAGING_DB_URL) is never picked up by accident.
+                          Refuses production.
+  load_from_production_readonly(...)
+                          PRODUCTION, read-only, and only when asked for by
+                          name (--production-readonly): CORPUS_SYNC_PROD_RO_DB_URL
+                          / CORPUS_SYNC_PROD_RO_DB_NAME, a login of its own with
+                          the read role only. The database must BE the
+                          production dashboard database (PROD_DB_NAME), so the
+                          two modes cannot be swapped by a wrong setting, and
+                          the crop and organisation masters are read where
+                          production keeps them (agriai.crop_master,
+                          agriai.organizations -- dashboard/db.py), not from the
+                          staging copies.
 
-READ-ONLY, enforced, not merely intended. Before reading, load_from_mongo:
-  * refuses the production database: its name (PROD_DB_NAME, or the default
-    "pop_dashboard"), and any URL on the same host as PROD_DB_URL;
+READ-ONLY, enforced, not merely intended. Before reading, both live loaders:
+  * load_from_mongo refuses the production database: its name (PROD_DB_NAME,
+    or the default "pop_dashboard"), and any URL on the same host as
+    PROD_DB_URL; load_from_production_readonly refuses anything else;
   * asks the server what this login may do (connectionStatus with privileges)
     and refuses a login that can write, create, drop or administer anything --
     so a read-write user cannot be used even by mistake;
@@ -33,7 +46,10 @@ package. The URL is never printed: it carries the password.
 
 The crop master on staging is the local copy `pop_crops`, and the organisation
 master `pop_org_master` (dashboard/db.py). Production's masters live in
-agriai.*, which this module never reads.
+agriai.*, which only load_from_production_readonly reads. An export of
+production names them by the collection the snapshot expects: export
+agriai.crop_master as pop_crops.json and agriai.organizations as
+pop_org_master.json.
 """
 from __future__ import annotations
 
@@ -194,12 +210,13 @@ def _host(url: str) -> str:
         return ""
 
 
-def check_not_production(url: str, db_name: str, *, prod_db_name: str | None, prod_db_url: str | None) -> None:
+def check_not_production(url: str, db_name: str, *, prod_db_name: str | None, prod_db_url: str | None,
+                         setting: str = "CORPUS_SYNC_DB_URL") -> None:
     names = {DEFAULT_PROD_DB_NAME, *([prod_db_name] if prod_db_name else [])}
     if db_name in names:
         raise CatalogueError(f"refusing database {db_name!r}: that is the production dashboard database")
     if prod_db_url and _host(url) and _host(url) == _host(prod_db_url):
-        raise CatalogueError("refusing: CORPUS_SYNC_DB_URL is on the production cluster")
+        raise CatalogueError(f"refusing: {setting} is on the production cluster")
 
 
 def write_privileges(status: dict) -> list[str]:
@@ -218,38 +235,111 @@ def write_privileges(status: dict) -> list[str]:
     return sorted(set(out))
 
 
-def load_from_mongo(url: str, db_name: str, *, prod_db_name: str | None = None, prod_db_url: str | None = None,
-                    client_factory: Callable | None = None) -> Catalogue:
-    """The catalogue from a live STAGING database, through a login that can only read."""
-    if not url or not db_name:
-        raise CatalogueError("CORPUS_SYNC_DB_URL and CORPUS_SYNC_DB_NAME must both be set")
-    check_not_production(url, db_name, prod_db_name=prod_db_name, prod_db_url=prod_db_url)
+def _readonly_client(url: str, client_factory: Callable | None):
     if client_factory is None:
         from pymongo import MongoClient
 
         def client_factory(u):
             return MongoClient(u, appname="pop-corpus-sync-readonly", readPreference="secondaryPreferred",
                                serverSelectionTimeoutMS=15000, retryWrites=False)
-    client = client_factory(url)
+    return client_factory(url)
+
+
+def check_read_only(db, label: str) -> None:
+    """Refuse unless the server says this login can only read. Used by every
+    live read in this package, before the first find."""
     try:
-        db = client[db_name]
-        try:
-            status = db.command("connectionStatus", showPrivileges=True)
-        except Exception as e:  # noqa: BLE001 -- the driver's message names the host, not the password
-            raise CatalogueError(f"could not reach the staging database: {e.__class__.__name__}") from None
-        writes = write_privileges(status)
-        if writes:
-            shown = ", ".join(writes[:8]) + (f" and {len(writes) - 8} more" if len(writes) > 8 else "")
-            raise CatalogueError("refusing: this login can do more than read (" + shown + "). "
-                                 "Use a login with the read role only.")
-        rows = {}
-        for name, fields in FIELDS.items():
-            rows[name] = list(ReadOnlyCollection(db[name]).find({}, {f: 1 for f in fields}))
-        missing = [n for n in REQUIRED_COLLECTIONS if not rows[n]
-                   and n not in (COLL_CROP_ALIASES, COLL_UPLOAD_QUEUE_ITEMS)]
-        if missing:
-            raise CatalogueError(f"{db_name} has no rows in: {', '.join(missing)} -- wrong database?")
-        return _build(rows, {"kind": "mongo", "database": db_name, "host": _host(url)})
+        status = db.command("connectionStatus", showPrivileges=True)
+    except Exception as e:  # noqa: BLE001 -- the driver's message names the host, not the password
+        raise CatalogueError(f"could not reach the {label} database: {e.__class__.__name__}") from None
+    writes = write_privileges(status)
+    if writes:
+        shown = ", ".join(writes[:8]) + (f" and {len(writes) - 8} more" if len(writes) > 8 else "")
+        raise CatalogueError("refusing: this login can do more than read (" + shown + "). "
+                             "Use a login with the read role only.")
+
+
+def _read_live(client, db_name: str, sources: dict[str, tuple[str, str]], source: dict, label: str) -> Catalogue:
+    """Read every required collection. `sources`: snapshot name -> (database,
+    collection) it is read from."""
+    db = client[db_name]
+    check_read_only(db, label)
+    rows = {}
+    for name, fields in FIELDS.items():
+        where_db, where_coll = sources[name]
+        rows[name] = list(ReadOnlyCollection(client[where_db][where_coll]).find({}, {f: 1 for f in fields}))
+    missing = [n for n in REQUIRED_COLLECTIONS if not rows[n]
+               and n not in (COLL_CROP_ALIASES, COLL_UPLOAD_QUEUE_ITEMS)]
+    if missing:
+        raise CatalogueError(f"{db_name} has no rows in: {', '.join(missing)} -- wrong database?")
+    return _build(rows, source)
+
+
+def load_from_mongo(url: str, db_name: str, *, prod_db_name: str | None = None, prod_db_url: str | None = None,
+                    client_factory: Callable | None = None) -> Catalogue:
+    """The catalogue from a live STAGING database, through a login that can only read."""
+    if not url or not db_name:
+        raise CatalogueError("CORPUS_SYNC_DB_URL and CORPUS_SYNC_DB_NAME must both be set")
+    check_not_production(url, db_name, prod_db_name=prod_db_name, prod_db_url=prod_db_url)
+    client = _readonly_client(url, client_factory)
+    try:
+        return _read_live(client, db_name, {name: (db_name, name) for name in FIELDS},
+                          {"kind": "mongo", "database": db_name, "host": _host(url)}, "staging")
+    finally:
+        client.close()
+
+
+# Where production keeps the masters another application owns (dashboard/config.py,
+# dashboard/db.py crops_collection / organizations_collection). The same env
+# names override them.
+DEFAULT_MASTER_DB_NAME = "agriai"
+DEFAULT_CROP_MASTER_COLLECTION = "crop_master"
+DEFAULT_ORG_MASTER_COLLECTION = "organizations"
+
+
+def production_sources(db_name: str, *, master_db: str | None = None, crop_master: str | None = None,
+                       org_master: str | None = None) -> dict[str, tuple[str, str]]:
+    """Snapshot name -> (database, collection) on production: our own pop_*
+    collections, and the two masters where production keeps them."""
+    sources = {name: (db_name, name) for name in FIELDS}
+    master_db = master_db or DEFAULT_MASTER_DB_NAME
+    sources[COLL_CROPS] = (master_db, crop_master or DEFAULT_CROP_MASTER_COLLECTION)
+    sources[COLL_ORG_MASTER] = (master_db, org_master or DEFAULT_ORG_MASTER_COLLECTION)
+    return sources
+
+
+def check_is_production(db_name: str, *, prod_db_name: str | None) -> str:
+    """The production dashboard database's name, if `db_name` is it; refuses
+    anything else, so the production mode cannot be pointed at staging (or at
+    any other database) by a wrong setting."""
+    expected = prod_db_name or DEFAULT_PROD_DB_NAME
+    if db_name != expected:
+        raise CatalogueError(
+            f"refusing: --production-readonly reads the production dashboard database {expected!r} "
+            f"(PROD_DB_NAME), and CORPUS_SYNC_PROD_RO_DB_NAME names {db_name!r}. Use --staging for staging.")
+    return expected
+
+
+def load_from_production_readonly(url: str, db_name: str, *, prod_db_name: str | None = None,
+                                  master_db: str | None = None, crop_master: str | None = None,
+                                  org_master: str | None = None,
+                                  client_factory: Callable | None = None) -> Catalogue:
+    """The catalogue from PRODUCTION, through a login that can only read.
+
+    Explicit and separate from load_from_mongo, whose production refusal is
+    unchanged. The login must hold no privilege beyond reading (checked with
+    the server, as for staging), on any database -- so a read-write production
+    user is refused even here."""
+    if not url or not db_name:
+        raise CatalogueError("CORPUS_SYNC_PROD_RO_DB_URL and CORPUS_SYNC_PROD_RO_DB_NAME must both be set")
+    check_is_production(db_name, prod_db_name=prod_db_name)
+    sources = production_sources(db_name, master_db=master_db, crop_master=crop_master, org_master=org_master)
+    client = _readonly_client(url, client_factory)
+    try:
+        return _read_live(client, db_name, sources,
+                          {"kind": "mongo-production-readonly", "database": db_name, "host": _host(url),
+                           "masters": {COLL_CROPS: ".".join(sources[COLL_CROPS]),
+                                       COLL_ORG_MASTER: ".".join(sources[COLL_ORG_MASTER])}}, "production")
     finally:
         client.close()
 

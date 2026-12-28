@@ -4,7 +4,18 @@
     python -m dashboard.corpus_sync fetch  --crawl-id ID [--created-since 2026-09-01] [--limit N] [--fetch-id ID]
     python -m dashboard.corpus_sync report --crawl-id ID [--fetch-id ID] [--since 2026-09-01]
     python -m dashboard.corpus_sync map     --crawl-id ID (--export-dir DIR | --staging)
-    python -m dashboard.corpus_sync compare --crawl-id ID [--fetch-id ID] (--export-dir DIR | --staging)
+    python -m dashboard.corpus_sync compare --crawl-id ID [--fetch-id ID] (--export-dir DIR | --staging
+                                                                         | --production-readonly)
+    python -m dashboard.corpus_sync plan    --report-id REPORT [--plan-id ID]
+    python -m dashboard.corpus_sync apply   --plan-id ID --target staging|production       (a dry-run)
+    python -m dashboard.corpus_sync apply   --plan-id ID --target staging --execute --plan-hash H
+    python -m dashboard.corpus_sync apply   --plan-id ID --target production --execute --plan-hash H \
+                                            --confirm-production <database> --backup-ref <backup id>
+    python -m dashboard.corpus_sync verify  --plan-id ID --run-id RUN (--export-dir DIR | --staging
+                                                                      | --production-readonly)
+
+See docs/corpus_sync_runbook.md for the order, the checks and the decisions
+still open. NOTHING here has been run against real data.
 
 Pass an existing --crawl-id / --fetch-id to resume it. crawl and fetch only READ
 from WorkDrive; report reads local files only. map and compare READ the POP
@@ -15,6 +26,19 @@ and write report files only. Nothing here writes to a database or to WorkDrive.
 then .env): a READ-ONLY staging login of its own, never the application's
 STAGING_DB_URL. It refuses the production database and any login that can
 write; see catalogue.py.
+
+--production-readonly reads CORPUS_SYNC_PROD_RO_DB_URL and
+CORPUS_SYNC_PROD_RO_DB_NAME: a READ-ONLY production login, refused if it can
+write anything, and only for the production database itself (PROD_DB_NAME).
+The crop and organisation masters are read from agriai (CROP_MASTER_DB_NAME,
+CROP_MASTER_COLLECTION, ORG_MASTER_COLLECTION override where).
+
+apply --execute writes through CORPUS_SYNC_WRITE_DB_URL / CORPUS_SYNC_WRITE_DB_NAME,
+a login used for nothing else. --target staging refuses production; --target
+production refuses anything else and needs --confirm-production, --plan-hash
+and --backup-ref. A dry-run (no --execute) reads through the read-only login of
+its target and never through the write login. apply exits 0 when every item
+was done or already done, 2 when some failed or the run was interrupted.
 
 map and compare REQUIRE the corpus root's folder id -- --corpus-root, or
 ZOHO_CORPUS_FOLDER_ID -- and refuse a crawl that did not start there, or whose
@@ -53,7 +77,16 @@ import os
 import sys
 from pathlib import Path
 
-from dashboard.corpus_sync.catalogue import CatalogueError, load_from_export, load_from_mongo
+from dashboard.corpus_sync.catalogue import (
+    CatalogueError,
+    check_is_production,
+    check_not_production,
+    check_read_only,
+    load_from_export,
+    load_from_mongo,
+    load_from_production_readonly,
+    production_sources,
+)
 from dashboard.corpus_sync.compare import (
     CrawlIncompleteError,
     CrawlRootError,
@@ -78,6 +111,7 @@ from dashboard.corpus_sync.fetch import (
     fetch,
 )
 from dashboard.corpus_sync.report import DEFAULT_REPORT_ROOT, DEFAULT_SINCE, report
+from dashboard.corpus_sync import migrate
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ENV_FILE = REPO_ROOT / ".env"
@@ -88,6 +122,13 @@ ZOHO_SETTINGS = REQUIRED_ZOHO_SETTINGS + ("ZOHO_ROOT_FOLDER_ID", "ZOHO_CORPUS_FO
 # What --staging takes from .env: the read-only login, and the production names
 # only so that they can be refused.
 CATALOGUE_SETTINGS = ("CORPUS_SYNC_DB_URL", "CORPUS_SYNC_DB_NAME", "PROD_DB_NAME", "PROD_DB_URL")
+# What --production-readonly takes: its own read-only login, the production
+# database's name, and where production keeps the masters.
+MASTER_SETTINGS = ("CROP_MASTER_DB_NAME", "CROP_MASTER_COLLECTION", "ORG_MASTER_COLLECTION")
+PROD_RO_SETTINGS = ("CORPUS_SYNC_PROD_RO_DB_URL", "CORPUS_SYNC_PROD_RO_DB_NAME", "PROD_DB_NAME") + MASTER_SETTINGS
+# What apply --execute takes: the write login, and the production names it is checked against.
+WRITE_SETTINGS = ("CORPUS_SYNC_WRITE_DB_URL", "CORPUS_SYNC_WRITE_DB_NAME", "PROD_DB_NAME", "PROD_DB_URL") \
+    + MASTER_SETTINGS
 
 
 def _read_env_file(path: Path) -> dict[str, str]:
@@ -214,6 +255,9 @@ def main(argv: list[str] | None = None) -> int:
                             help="A directory of mongoexport files, one per collection (<collection>.json).")
         source.add_argument("--staging", action="store_true",
                             help="Read staging through CORPUS_SYNC_DB_URL / CORPUS_SYNC_DB_NAME (a read-only login).")
+        source.add_argument("--production-readonly", action="store_true",
+                            help="Read PRODUCTION through CORPUS_SYNC_PROD_RO_DB_URL / CORPUS_SYNC_PROD_RO_DB_NAME "
+                                 "(a read-only login; refused if it can write).")
         m.add_argument("--corpus-root", default=None, metavar="FOLDER_ID",
                        help="WorkDrive folder id of the corpus root; the crawl must have started there. "
                             "Default: $ZOHO_CORPUS_FOLDER_ID. Required one way or the other.")
@@ -225,7 +269,40 @@ def main(argv: list[str] | None = None) -> int:
         m.add_argument("--crawl-root", type=Path, default=DEFAULT_OUT_ROOT)
         m.add_argument("--out", type=Path, default=DEFAULT_REPORT_ROOT, help=f"Default: {DEFAULT_REPORT_ROOT}")
 
+    pl = sub.add_parser("plan", help="Stage 5: the changes a finished comparison allows (local files only).")
+    pl.add_argument("--report-id", required=True, help="A compare report made with a complete --fetch-id.")
+    pl.add_argument("--report-root", type=Path, default=DEFAULT_REPORT_ROOT)
+    pl.add_argument("--fetch-root", type=Path, default=DEFAULT_FETCH_ROOT)
+    pl.add_argument("--plan-id", default=None)
+    pl.add_argument("--out", type=Path, default=migrate.DEFAULT_PLAN_ROOT)
+
+    ap = sub.add_parser("apply", help="Dry-run a plan against its target, or --execute it.")
+    ap.add_argument("--plan-id", required=True)
+    ap.add_argument("--plan-root", type=Path, default=migrate.DEFAULT_PLAN_ROOT)
+    ap.add_argument("--target", required=True, choices=("staging", "production"))
+    ap.add_argument("--execute", action="store_true", help="Write. Without it, a dry-run that writes nothing.")
+    ap.add_argument("--plan-hash", default=None, help="The plan's hash, as the dry-run printed it. Required to write.")
+    ap.add_argument("--confirm-production", default=None, metavar="DATABASE",
+                    help="Production only: the production database's name, typed back.")
+    ap.add_argument("--backup-ref", default=None, help="Production only: the backup taken just before this run.")
+    ap.add_argument("--run-id", default=None)
+
+    ve = sub.add_parser("verify", help="Check an applied run against a fresh read-only snapshot of the target.")
+    ve.add_argument("--plan-id", required=True)
+    ve.add_argument("--run-id", required=True)
+    ve.add_argument("--plan-root", type=Path, default=migrate.DEFAULT_PLAN_ROOT)
+    vsource = ve.add_mutually_exclusive_group(required=True)
+    vsource.add_argument("--export-dir", type=Path, default=None)
+    vsource.add_argument("--staging", action="store_true")
+    vsource.add_argument("--production-readonly", action="store_true")
+
     args = parser.parse_args(argv)
+    if args.command == "plan":
+        return _plan(args)
+    if args.command == "apply":
+        return _apply(args)
+    if args.command == "verify":
+        return _verify(args)
     if args.command == "fetch":
         return _fetch(args)
     if args.command == "report":
@@ -290,13 +367,129 @@ def _report(args) -> int:
     return 0 if coverage["crawl"]["complete"] else 2
 
 
+def _env_values(names) -> dict[str, str]:
+    load_zoho_settings(names=names)
+    return {n: (os.environ.get(n) or "").strip() for n in names}
+
+
+def _masters(env: dict) -> dict:
+    return {"master_db": env.get("CROP_MASTER_DB_NAME") or None,
+            "crop_master": env.get("CROP_MASTER_COLLECTION") or None,
+            "org_master": env.get("ORG_MASTER_COLLECTION") or None}
+
+
+def mongo_client(url: str, *, write: bool):
+    """The one place a live MongoClient is made (tests replace it)."""
+    from pymongo import MongoClient
+
+    return MongoClient(url, appname="pop-corpus-sync-" + ("migrate" if write else "readonly"),
+                       serverSelectionTimeoutMS=15000, retryWrites=write)
+
+
 def _catalogue(args):
     if args.export_dir is not None:
         return load_from_export(args.export_dir)
+    if getattr(args, "production_readonly", False):
+        env = _env_values(PROD_RO_SETTINGS)
+        return load_from_production_readonly(
+            env["CORPUS_SYNC_PROD_RO_DB_URL"], env["CORPUS_SYNC_PROD_RO_DB_NAME"],
+            prod_db_name=env["PROD_DB_NAME"] or None, **_masters(env),
+            client_factory=lambda u: mongo_client(u, write=False))
     load_zoho_settings(names=CATALOGUE_SETTINGS)
     env = {n: (os.environ.get(n) or "").strip() for n in CATALOGUE_SETTINGS}
     return load_from_mongo(env["CORPUS_SYNC_DB_URL"], env["CORPUS_SYNC_DB_NAME"],
                            prod_db_name=env["PROD_DB_NAME"] or None, prod_db_url=env["PROD_DB_URL"] or None)
+
+
+# -- plan / apply / verify -------------------------------------------------------------------
+
+
+def _plan(args) -> int:
+    plan_id = args.plan_id or migrate.new_plan_id()
+    try:
+        plan = migrate.build_plan(args.report_root / args.report_id, args.out / plan_id, fetch_root=args.fetch_root)
+    except migrate.MigrationError as e:
+        print(f"[plan] {e}", file=sys.stderr)
+        return 4
+    print(f"[plan] {plan['plan_id']}: {plan['items_total']} item(s) {json.dumps(plan['items'])}; "
+          f"{plan['excluded_total']} excluded {json.dumps(plan['excluded'])}. Plan hash: {plan['plan_hash']}. "
+          f"Output: {args.out / plan_id}")
+    return 0
+
+
+def _open_target(target: str, *, write: bool):
+    """(client, GuardedDatabase, masters) for the target. A dry-run opens the
+    target's READ-ONLY login and checks with the server that it cannot write;
+    --execute opens the write login. Either way the target is checked to be
+    the one named: staging is never production, production is never anything
+    else."""
+    if write:
+        env = _env_values(WRITE_SETTINGS)
+        url, name, setting = env["CORPUS_SYNC_WRITE_DB_URL"], env["CORPUS_SYNC_WRITE_DB_NAME"], "CORPUS_SYNC_WRITE_DB_URL"
+    elif target == "production":
+        env = _env_values(PROD_RO_SETTINGS + ("PROD_DB_URL",))
+        url, name, setting = (env["CORPUS_SYNC_PROD_RO_DB_URL"], env["CORPUS_SYNC_PROD_RO_DB_NAME"],
+                              "CORPUS_SYNC_PROD_RO_DB_URL")
+    else:
+        env = _env_values(CATALOGUE_SETTINGS + MASTER_SETTINGS)
+        url, name, setting = env["CORPUS_SYNC_DB_URL"], env["CORPUS_SYNC_DB_NAME"], "CORPUS_SYNC_DB_URL"
+    if not url or not name:
+        raise CatalogueError(f"{setting} and {setting.replace('_URL', '_NAME')} must both be set")
+    if target == "production":
+        check_is_production(name, prod_db_name=env.get("PROD_DB_NAME") or None)
+    else:
+        check_not_production(url, name, prod_db_name=env.get("PROD_DB_NAME") or None,
+                             prod_db_url=env.get("PROD_DB_URL") or None, setting=setting)
+    client = mongo_client(url, write=write)
+    if not write:
+        check_read_only(client[name], target)
+    db = migrate.GuardedDatabase(client[name], mode="migrate" if write else "read")
+    if target == "production":
+        sources = production_sources(name, **_masters(env))
+        crop_db, crop_coll = sources["pop_crops"]
+        org_db, org_coll = sources["pop_org_master"]
+        masters = {"crop": migrate.GuardedDatabase(client[crop_db], mode="read")[crop_coll],
+                   "organization": migrate.GuardedDatabase(client[org_db], mode="read")[org_coll]}
+    else:
+        masters = {"crop": db["pop_crops"], "organization": db["pop_org_master"]}
+    return client, db, masters
+
+
+def _apply(args) -> int:
+    plan_dir = args.plan_root / args.plan_id
+    try:
+        plan, _items = migrate.load_plan(plan_dir)
+        if args.execute and args.plan_hash != plan["plan_hash"]:
+            raise migrate.MigrationError("--execute needs --plan-hash, the plan's hash as the dry-run printed it")
+        if not args.execute and (args.confirm_production or args.backup_ref):
+            raise migrate.MigrationError("--confirm-production and --backup-ref go with --execute")
+        client, db, masters = _open_target(args.target, write=args.execute)
+        try:
+            summary = migrate.run_apply(
+                plan_dir, db, masters, target=args.target, execute=args.execute, run_id=args.run_id,
+                production_confirmation={"confirm_database": args.confirm_production,
+                                         "confirm_plan_hash": args.plan_hash, "backup_ref": args.backup_ref}
+                if args.target == "production" else None)
+        finally:
+            client.close()
+    except (CatalogueError, migrate.MigrationError) as e:
+        print(f"[apply] {e}", file=sys.stderr)
+        return 4
+    if not args.execute:
+        print(f"[dry-run] nothing was written. To apply exactly this plan: --execute --plan-hash {plan['plan_hash']}")
+    return 0 if summary["status"] == "finished" else 2
+
+
+def _verify(args) -> int:
+    try:
+        cat = _catalogue(args)
+        result = migrate.verify(args.plan_root / args.plan_id, args.run_id, cat)
+    except (CatalogueError, migrate.MigrationError) as e:
+        print(f"[verify] {e}", file=sys.stderr)
+        return 4
+    print(f"[verify] {result['checked']} item(s) checked, {result['problems']} with problems; "
+          f"verified: {result['verified']}")
+    return 0 if result["verified"] else 2
 
 
 def _compare(args) -> int:
